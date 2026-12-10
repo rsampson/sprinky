@@ -58,7 +58,6 @@ SprinklerState state = { .wateringDisabled = false,
                          .activeDays = 0x7F,
                          .valveEnabled = 0xFF };
 
-char charBuf[bufferSize];
 // temperature measuring stuff ********************************************
 
 #ifdef DS18B20
@@ -109,6 +108,7 @@ static bool readDiode(float &tempF) {
 }
 
 bool tempFromWeather = false;
+bool tempKnown = false;
 
 // Outside temperature, trying each source in turn on every call: DS18B20,
 // then the A0 diode, then Open-Meteo's current air temperature (display only:
@@ -119,6 +119,7 @@ int getTempF() {
   static const char *lastSource = nullptr;
   const char *source;
   float tempF;
+  bool known = true;
 #ifdef DS18B20
   if (readDs18b20(tempF)) source = "DS18B20";
   else
@@ -128,7 +129,9 @@ int getTempF() {
   else {
     tempF = 70.0f;
     source = "none (fixed 70F)";
+    known = false;
   }
+  tempKnown = known;
   tempFromWeather = (strcmp(source, "Open-Meteo") == 0);
   if (source != lastSource) {
     webPrint("Temp source: %s\n", source);
@@ -249,7 +252,7 @@ void setup() {
     preferences.putString("timezone", "UTC");
     Serial.println("Initialize Time Zone to UTC");
   }
-  setTime(currentLocalTime());
+  initClock();  // NTP time if we already have it, else the time last saved to flash
   setSyncProvider(currentLocalTime);
   setSyncInterval(300);  // sync time server every 5 minutes
 
@@ -274,6 +277,9 @@ void setup() {
   // 2.5dB attenuation spans ~0-1.25V: better resolution for a ~0.4-0.7V diode
   analogSetPinAttenuation(A0, ADC_2_5db);
 #endif
+  // loop() checks the schedule before its first temperature sample, and the
+  // freeze check needs a real one.
+  state.cur_temp = getTempF();
   dayBuffer.clear();
 
   Serial.println("configuring web server");
@@ -315,16 +321,25 @@ void loop() {
   // timeout otherwise, which would stall the loop (and the watering trigger
   // window) for the whole duration of a WiFi outage. TimeLib's now() keeps
   // free-running off millis() in the meantime, so timekeeping still advances.
+#ifdef MASTER_VALVE_PULSED
+  // An NTP request that gets no reply blocks for a second, long enough for
+  // the dead-man circuit to drop the master valve: leave NTP until the valves
+  // are closed.
+  if (WiFi.status() == WL_CONNECTED && !anyValveOpen()) {
+#else
   if (WiFi.status() == WL_CONNECTED) {
+#endif
     timeClient.update();  // run ntp time client
   }
   processWebCommands(); // web UI valve/run/reboot requests (only loop() touches valves/timer)
   controlRelays();      // activate relay if correct time
   valveWatchdog();      // last-resort: close any valve open past its limit
+  masterValveService(); // after the watchdog: pulses only for a valve it has just passed
   ElegantOTA.loop();
 
   if (millis() - lastHousekeepingMs >= 1000) {  // once per second housekeeping (rollover-safe)
     timer.tick();                        // tick the timer (to shut down valve tests after two minutes)
+    clockService();                      // adopt NTP / browser time when offered; save the time hourly
     state.cur_temp = getTempF();         // sample sensor here (loop ctx); web handlers read the cache
     updateHourlyTempAverage();
     updateAutoSeason();                  // follow calendar seasons unless manually overridden
