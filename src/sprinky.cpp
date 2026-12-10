@@ -108,6 +108,7 @@ static bool readDiode(float &tempF) {
 }
 
 bool tempFromWeather = false;
+bool tempKnown = false;
 
 // Outside temperature, trying each source in turn on every call: DS18B20,
 // then the A0 diode, then Open-Meteo's current air temperature (display only:
@@ -118,6 +119,7 @@ int getTempF() {
   static const char *lastSource = nullptr;
   const char *source;
   float tempF;
+  bool known = true;
 #ifdef DS18B20
   if (readDs18b20(tempF)) source = "DS18B20";
   else
@@ -127,7 +129,9 @@ int getTempF() {
   else {
     tempF = 70.0f;
     source = "none (fixed 70F)";
+    known = false;
   }
+  tempKnown = known;
   tempFromWeather = (strcmp(source, "Open-Meteo") == 0);
   if (source != lastSource) {
     webPrint("Temp source: %s\n", source);
@@ -273,6 +277,9 @@ void setup() {
   // 2.5dB attenuation spans ~0-1.25V: better resolution for a ~0.4-0.7V diode
   analogSetPinAttenuation(A0, ADC_2_5db);
 #endif
+  // loop() checks the schedule before its first temperature sample, and the
+  // freeze check needs a real one.
+  state.cur_temp = getTempF();
   dayBuffer.clear();
 
   Serial.println("configuring web server");

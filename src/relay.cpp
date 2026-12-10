@@ -50,6 +50,8 @@ static const unsigned long MANUAL_VALVE_MS = 60000;  // manual valve-test durati
 // Valve-open time used today against MAX_DAILY_SECONDS. Counted by
 // valveWatchdog(), zeroed by controlRelays() when the date changes.
 static unsigned long dailyOpenMs = 0;
+// Spare time a shortened cycle leaves under the limit, so it ends normally.
+static const unsigned long DAILY_MARGIN_MS = 60000;
 static bool dailyLimitReached() {
   return dailyOpenMs >= MAX_DAILY_SECONDS * 1000UL;
 }
@@ -237,6 +239,32 @@ void resetAutoRunLatch() {
   setAutoRunLatch(stillAhead ? -1 : (long)year(t) * 10000 + month(t) * 100 + day(t));
 }
 
+// When the season was last switched by hand (local time, 0 = never), kept in
+// flash ("pickedAt"). A start time that had already gone by at that moment
+// belongs to a schedule that wasn't active then, so it isn't caught up. The
+// "lastRun" latch is deliberately left alone: the dashboard switches season as
+// soon as one is picked, and looking at another season and switching back must
+// not cost today's run, or give a second one.
+static uint32_t seasonPickedAt = 0;
+static bool pickedAtLoaded = false;
+
+void noteSeasonPicked() {
+  if (!clockIsSet()) return;
+  seasonPickedAt = (uint32_t)now();
+  pickedAtLoaded = true;
+  preferences.putULong("pickedAt", seasonPickedAt);
+}
+
+// True if the season was picked today, after today's start time had passed.
+static bool startPassedBeforePick(time_t t, int schedMins) {
+  if (!pickedAtLoaded) {
+    seasonPickedAt = preferences.getULong("pickedAt", 0);
+    pickedAtLoaded = true;
+  }
+  const uint32_t midnight = (uint32_t)previousMidnight(t);
+  return seasonPickedAt >= midnight + schedMins * 60UL && seasonPickedAt < midnight + 86400UL;
+}
+
 // --- Hargreaves ET0 (FAO-56 Irrigation & Drainage Paper 56, eqs. 21-25, 52) ---
 
 // Extraterrestrial radiation Ra (MJ/m^2/day) for a latitude and day of year.
@@ -346,8 +374,16 @@ static bool cycleTimeout(void*) {
   return false;
 }
 
+// Length of a cycle at the current run times and scale factor.
+static unsigned long cycleLengthMs() {
+  unsigned long ms = 0;
+  for (int i = 0; i < NUM_RELAYS; i++) ms += cycleRuntime(i) * state.temp_adjust;
+  return ms;
+}
+
 // Starts a watering cycle right now: computes temp_adjust from the current
-// average temperature (or pins it to 1.0x if scaling is off), arms the
+// average temperature (or pins it to 1.0x if scaling is off), shortens it if
+// the cycle won't fit under the daily limit, arms the
 // cycle's safety timer (computed length + 5 min), and marks the cycle as running. Shared by
 // the scheduled auto-trigger and the manual "Run Now" API so a manual run
 // always gets a fresh scaling factor instead of reusing whatever a prior
@@ -357,7 +393,8 @@ void startCycle() {
     webPrint("No valves enabled: watering cycle not started\n");
     return;
   }
-  if (dailyLimitReached()) {
+  // Less than a minute of watering left after the margin: not worth starting.
+  if (dailyOpenMs + 2 * DAILY_MARGIN_MS >= MAX_DAILY_SECONDS * 1000UL) {
     webPrint("Daily watering limit reached: watering cycle not started\n");
     return;
   }
@@ -375,9 +412,18 @@ void startCycle() {
     webPrint("Temperature scaling off: run times as set\n");
   }
 
+  // A cycle that won't fit in what's left of the daily limit has every zone
+  // shortened, rather than the watchdog cutting off the last ones.
+  unsigned long cycleMs = cycleLengthMs();
+  const unsigned long fitMs = MAX_DAILY_SECONDS * 1000UL - dailyOpenMs - DAILY_MARGIN_MS;
+  if (cycleMs > fitMs) {
+    webPrint("Daily watering limit: run times cut to %lu%% so every zone fits\n",
+             (unsigned long)((uint64_t)fitMs * 100 / cycleMs));
+    state.temp_adjust = (uint32_t)((uint64_t)state.temp_adjust * fitMs / cycleMs);
+    cycleMs = cycleLengthMs();
+  }
+
   // Safety: force all valves off 5 min after the cycle should have ended.
-  unsigned long cycleMs = 0;
-  for (int i = 0; i < NUM_RELAYS; i++) cycleMs += cycleRuntime(i) * state.temp_adjust;
   timer.in(cycleMs + 300000UL, cycleTimeout);
   state.runCycle = true;
 }
@@ -411,8 +457,30 @@ void controlRelays() {
   // and we haven't already run today.
   bool inWindow = (nowMins >= schedMins) && (nowMins < schedMins + CATCHUP_MINUTES);
   // Not on a clock that has never been set (it would count from 1970).
-  if (clockIsSet() && todayActive && inWindow && dayKey != lastAutoRunDayKey && state.runCycle == false) {  // trigger start of cycle
+  const bool due = clockIsSet() && todayActive && inWindow && dayKey != lastAutoRunDayKey && state.runCycle == false
+                   && !startPassedBeforePick(t, schedMins);
+
+  // With no real temperature yet, hold a due run so the freeze check can get
+  // one -- unless the catch-up window or the day would end first.
+  static bool holding = false;
+  static unsigned long holdStartMs = 0;
+  bool waiting = false;
+  if (due && !tempKnown) {
+    const int windowEnd = min(schedMins + CATCHUP_MINUTES, 24 * 60);
+    const bool roomToWait = windowEnd - nowMins > (int)(FREEZE_WAIT_MS / 60000UL) + 1;
+    if (!holding && roomToWait) {
+      holding = true;
+      holdStartMs = millis();
+      webPrint("Watering due: waiting for an outside temperature first\n");
+    }
+    waiting = holding && roomToWait && millis() - holdStartMs < FREEZE_WAIT_MS;
+  } else {
+    holding = false;
+  }
+
+  if (due && !waiting) {  // trigger start of cycle
     setAutoRunLatch(dayKey);  // set first: a skipped day isn't retried
+    if (!tempKnown) webPrint("No outside temperature: watering without a freeze check\n");
     if (state.cur_temp < FREEZE_SKIP_F) {
       webPrint("Skipping watering: %dF outside is below the %dF freeze limit\n", (int)state.cur_temp,
                (int)FREEZE_SKIP_F);

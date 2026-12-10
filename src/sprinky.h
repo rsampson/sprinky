@@ -51,6 +51,7 @@ extern CircularBuffer<float, 24> dayBuffer;
 extern char logBuf[bufferSize];  // recent webPrint() output, NUL-terminated (debug.cpp)
 extern const char *etSource;  // ET0 source of the last cycle, owned by relay.cpp
 extern bool tempFromWeather;  // last getTempF() reading came from Open-Meteo, not a sensor
+extern bool tempKnown;  // last getTempF() reading is a real one, not the fixed 70F
 extern uint8_t curSeason;  // active season profile (0=Summer..3=Spring), owned by web_server.cpp
 
 // Timezone variables and Days array are declared in time_manager.h
@@ -63,6 +64,7 @@ void updateHourlyTempAverage();
 void controlRelays();
 void startCycle();
 void resetAutoRunLatch();
+void noteSeasonPicked();  // call before loading a season picked by hand
 void relayConfig();
 void relayOn(int relay_index);
 void allOff();

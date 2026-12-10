@@ -227,7 +227,9 @@ static void handleSchedule(AsyncWebServerRequest *request, JsonVariant &json) {
   // from the previously active season, which would otherwise silently
   // overwrite the target season's profile with stale data.
   uint8_t season = body["season"] | curSeason;
-  if (season < NUM_SEASONS && season != curSeason) {
+  const bool switched = season < NUM_SEASONS && season != curSeason;
+  if (switched) {
+    noteSeasonPicked();  // before loadSeason(): loop() mustn't see the new time first
     curSeason = season;
     preferences.putUChar("curSeason", curSeason);
     loadSeason(curSeason);
@@ -242,8 +244,9 @@ static void handleSchedule(AsyncWebServerRequest *request, JsonVariant &json) {
   state.activeDays = body["activeDays"] | state.activeDays;
   // Only clear the once-per-day auto-run latch if the run time itself
   // changed -- saving for an unrelated reason (renaming a valve, toggling a
-  // day) shouldn't risk re-firing a cycle that already ran today.
-  if (state.runHour != prevHour || state.runMinute != prevMinute) {
+  // day) shouldn't risk re-firing a cycle that already ran today. A season
+  // switch is covered by noteSeasonPicked() above and keeps the latch.
+  if (!switched && (state.runHour != prevHour || state.runMinute != prevMinute)) {
     resetAutoRunLatch();
   }
 
@@ -298,6 +301,7 @@ static void handleSeason(AsyncWebServerRequest *request, JsonVariant &json) {
     request->send(400, "text/plain", "invalid season");
     return;
   }
+  if (season != curSeason) noteSeasonPicked();  // before loadSeason(), as in handleSchedule()
   curSeason = (uint8_t)season;
   preferences.putUChar("curSeason", curSeason);
   loadSeason(curSeason);

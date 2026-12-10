@@ -113,6 +113,11 @@ constexpr int RAIN_FORECAST_MIN_PROB = 70;
 // Freeze skip: a scheduled run is skipped when the outside temperature is
 // below this (F) at start time.
 constexpr float FREEZE_SKIP_F = 37.0f;
+// With no real temperature yet (a board with no sensor, just after a reboot),
+// a due run waits up to this long for the Open-Meteo reading. If none arrives
+// it waters as usual. A fetch that fails (Wi-Fi back before the internet is)
+// isn't retried for 15 minutes, so only a longer wait than that covers it.
+constexpr unsigned long FREEZE_WAIT_MS = 120000;  // 2 min
 
 // Relay active level. Some relay boards are active-low (a LOW signal closes the
 // relay contact / opens the valve). Swap these if your valves energize backwards.
@@ -142,7 +147,8 @@ constexpr float FREEZE_SKIP_F = 37.0f;
 constexpr unsigned long MAX_VALVE_SECONDS = 7200;
 // Total valve-open time allowed per calendar day, all zones together. Past
 // it, everything closes and nothing opens again until the next day (or a
-// reboot: the count is kept in RAM).
+// reboot: the count is kept in RAM). A cycle that won't fit in what's left
+// has all its run times shortened by startCycle(), so no zone is left out.
 constexpr unsigned long MAX_DAILY_SECONDS = 28800;  // 8 h
 
 // --- Missed-run catch-up ---
