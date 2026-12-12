@@ -19,9 +19,10 @@ AsyncWebServer server(80);
 
 extern bool valveIsOpen[];
 
-// Active season profile (0=Summer, 1=Fall, 2=Winter, 3=Spring). Schedule
-// settings are stored per season under "s<n>_" key prefixes; only one season's
-// values are loaded into `state` at a time. Also read by relay.cpp to pick the
+// Active season profile (0=Summer, 1=Fall, 2=Winter, 3=Spring). Only the
+// per-valve run times are stored per season, under "s<n>_slide<i>" keys; the
+// start time, watering days and valve names are global. Only one season's run
+// times are loaded into `state` at a time. Also read by relay.cpp to pick the
 // season's ET reference day for temperature scaling.
 uint8_t curSeason = 0;
 static const uint8_t NUM_SEASONS = 4;
@@ -37,14 +38,15 @@ static const char *seasonName(uint8_t s) {
   return (s < NUM_SEASONS) ? names[s] : "?";
 }
 
-// Load one season's persisted schedule (hour/minute/days/per-valve runtime) into
-// state; mirrors handleSchedule()'s per-season writes. Declared here so both
+// Load one season's persisted per-valve run times into state; mirrors
+// handleSchedule()'s per-season writes. Declared here so both
 // handleSchedule() and handleSeason() can call it (defined further below).
 static void loadSeason(uint8_t s);
+static void loadSchedule();
 
-// The active season's valve names, kept in RAM so /api/status (polled every
-// second) doesn't read them from flash each time. Filled by loadSeason(),
-// updated by handleSchedule(). 14 characters, the dashboard's field limit.
+// The valve names, kept in RAM so /api/status (polled every second) doesn't
+// read them from flash each time. Filled by loadSchedule(), updated by
+// handleSchedule(). 14 characters, the dashboard's field limit.
 static char valveName[NUM_RELAYS][15];
 
 static void sendJson(AsyncWebServerRequest *request, JsonDocument &doc) {
@@ -221,8 +223,8 @@ static void handleSchedule(AsyncWebServerRequest *request, JsonVariant &json) {
     return;
   }
 
-  // A Save may also switch which season these settings belong to. Load that
-  // season's own saved schedule first, so any field this request doesn't
+  // A Save may also switch which season the run times belong to. Load that
+  // season's own saved run times first, so any run time this request doesn't
   // specify defaults to its saved value -- not whatever was left in `state`
   // from the previously active season, which would otherwise silently
   // overwrite the target season's profile with stale data.
@@ -233,8 +235,6 @@ static void handleSchedule(AsyncWebServerRequest *request, JsonVariant &json) {
     curSeason = season;
     preferences.putUChar("curSeason", curSeason);
     loadSeason(curSeason);
-    hour = body["hour"] | state.runHour;
-    minute = body["minute"] | state.runMinute;
   }
 
   uint8_t prevHour = state.runHour;
@@ -251,12 +251,9 @@ static void handleSchedule(AsyncWebServerRequest *request, JsonVariant &json) {
   }
 
   char key[14];
-  seasonKey(key, curSeason, "hour");
-  preferences.putString(key, String(state.runHour));
-  seasonKey(key, curSeason, "minute");
-  preferences.putString(key, String(state.runMinute));
-  seasonKey(key, curSeason, "activeDays");
-  preferences.putUChar(key, state.activeDays);
+  preferences.putString("hour", String(state.runHour));
+  preferences.putString("minute", String(state.runMinute));
+  preferences.putUChar("activeDays", state.activeDays);
 
   JsonArray valves = body["valves"].as<JsonArray>();
   uint8_t enabled = state.valveEnabled;
@@ -275,9 +272,8 @@ static void handleSchedule(AsyncWebServerRequest *request, JsonVariant &json) {
 
     char base[10];
     sprintf(base, "name%d", i + 1);
-    seasonKey(key, curSeason, base);
     strlcpy(valveName[i], name, sizeof(valveName[i]));
-    preferences.putString(key, valveName[i]);
+    preferences.putString(base, valveName[i]);
 
     sprintf(base, "slide%d", i + 1);
     seasonKey(key, curSeason, base);
@@ -287,7 +283,7 @@ static void handleSchedule(AsyncWebServerRequest *request, JsonVariant &json) {
     state.valveEnabled = enabled;
     preferences.putUChar("valveEn", enabled);
   }
-  webPrint("Saved %s schedule: start %02d:%02d, days 0x%02X\n",
+  webPrint("Saved schedule (%s run times): start %02d:%02d, days 0x%02X\n",
            seasonName(curSeason), state.runHour, state.runMinute, state.activeDays);
   request->send(200, "text/plain", "ok");
 }
@@ -305,8 +301,7 @@ static void handleSeason(AsyncWebServerRequest *request, JsonVariant &json) {
   curSeason = (uint8_t)season;
   preferences.putUChar("curSeason", curSeason);
   loadSeason(curSeason);
-  webPrint("Loaded %s schedule: start %02d:%02d, days 0x%02X\n",
-           seasonName(curSeason), state.runHour, state.runMinute, state.activeDays);
+  webPrint("Loaded %s run times\n", seasonName(curSeason));
   request->send(200, "text/plain", "ok");
 }
 
@@ -373,18 +368,11 @@ static AsyncCallbackJsonWebHandler *jsonHandler(const char *uri, ArJsonRequestHa
   return new AsyncCallbackJsonWebHandler(uri, fn);
 }
 
-// Load one season's persisted schedule (hour/minute/days/per-valve runtime) into
+// Load one season's persisted per-valve run times into
 // state; mirrors handleSchedule()'s per-season writes. tempScaling is a global
 // sensor setting, not per-season, so it stays under its own key.
 static void loadSeason(uint8_t s) {
   char key[14];
-  seasonKey(key, s, "hour");
-  state.runHour = preferences.getString(key, "8").toInt();
-  seasonKey(key, s, "minute");
-  state.runMinute = preferences.getString(key, "0").toInt();
-  seasonKey(key, s, "activeDays");
-  state.activeDays = preferences.getUChar(key, 0x7F);
-
   state.tempScaling = preferences.getBool("tempScale", false);  // default off: set up baseline run times first
 
   for (int i = 0; i < NUM_RELAYS; i++) {
@@ -398,52 +386,61 @@ static void loadSeason(uint8_t s) {
     if (runtime < 0) runtime = 0;
     if (runtime > 3600) runtime = 3600;  // 60 min/valve cap
     state.runtime[i] = (unsigned long)runtime;
+  }
+}
 
+// Load the schedule settings shared by all seasons: start time, watering days
+// and valve names. Stored under the plain keys "hour", "minute", "activeDays",
+// "name<i>".
+static void loadSchedule() {
+  state.runHour = preferences.getString("hour", "8").toInt();
+  state.runMinute = preferences.getString("minute", "0").toInt();
+  state.activeDays = preferences.getUChar("activeDays", 0x7F);
+  for (int i = 0; i < NUM_RELAYS; i++) {
+    char base[10];
     sprintf(base, "name%d", i + 1);
-    seasonKey(key, s, base);
     char defVal[15];
     sprintf(defVal, "valve %d", i + 1);
-    strlcpy(valveName[i], preferences.getString(key, defVal).c_str(), sizeof(valveName[i]));
+    strlcpy(valveName[i], preferences.getString(base, defVal).c_str(), sizeof(valveName[i]));
+  }
+}
+
+// One-time migration for firmware that stored hour/minute/days/names per
+// season: copy the active season's values to the global keys, unless those
+// already exist. Old s<n>_hour/minute/activeDays/name keys are left unread.
+static void migrateSeasonalSchedule() {
+  if (preferences.isKey("hour")) return;
+  char key[14];
+  seasonKey(key, curSeason, "hour");
+  if (!preferences.isKey(key)) return;  // fresh device, or only legacy keys
+  preferences.putString("hour", preferences.getString(key, "8"));
+  seasonKey(key, curSeason, "minute");
+  preferences.putString("minute", preferences.getString(key, "0"));
+  seasonKey(key, curSeason, "activeDays");
+  preferences.putUChar("activeDays", preferences.getUChar(key, 0x7F));
+  for (int i = 0; i < NUM_RELAYS; i++) {
+    char base[10];
+    sprintf(base, "name%d", i + 1);
+    seasonKey(key, curSeason, base);
+    if (preferences.isKey(key)) preferences.putString(base, preferences.getString(key, ""));
   }
 }
 
 // One-time migration: if no season profiles exist yet, seed Summer (season 0)
-// from the pre-seasonal flat keys so a deployed device keeps its schedule.
+// run times from the pre-seasonal flat "slide<i>" keys so a deployed device
+// keeps its schedule. The legacy hour/minute/activeDays/name keys are already
+// the global keys and stay where they are.
 static void seedSeasonFromLegacy() {
-  if (preferences.isKey("curSeason") || preferences.isKey("s0_hour")) return;
-  if (!preferences.isKey("hour")) return;  // nothing to migrate (fresh device)
+  if (preferences.isKey("curSeason") || preferences.isKey("s0_slide1")) return;
 
   char key[14];
-  seasonKey(key, 0, "hour");
-  preferences.putString(key, preferences.getString("hour", "8"));
-  seasonKey(key, 0, "minute");
-  preferences.putString(key, preferences.getString("minute", "0"));
-  seasonKey(key, 0, "activeDays");
-  preferences.putUChar(key, preferences.getUChar("activeDays", 0x7F));
-  // Clear the legacy keys once migrated so they don't sit in NVS unread
-  // forever -- this is a one-time bridge, not a permanent fixture.
-  preferences.remove("hour");
-  preferences.remove("minute");
-  preferences.remove("activeDays");
-
   for (int i = 0; i < NUM_RELAYS; i++) {
     char base[10];
-    char legacy[10];
-
-    sprintf(base, "name%d", i + 1);
-    sprintf(legacy, "name%d", i + 1);
-    if (preferences.isKey(legacy)) {
-      seasonKey(key, 0, base);
-      preferences.putString(key, preferences.getString(legacy, ""));
-      preferences.remove(legacy);
-    }
-
     sprintf(base, "slide%d", i + 1);
-    sprintf(legacy, "slide%d", i + 1);
-    if (preferences.isKey(legacy)) {
+    if (preferences.isKey(base)) {
       seasonKey(key, 0, base);
-      preferences.putString(key, preferences.getString(legacy, "300"));
-      preferences.remove(legacy);
+      preferences.putString(key, preferences.getString(base, "300"));
+      preferences.remove(base);
     }
   }
 }
@@ -475,15 +472,16 @@ void updateAutoSeason() {
   curSeason = cal;
   preferences.putUChar("curSeason", curSeason);
   loadSeason(curSeason);
-  webPrint("Season auto-switched to %s: start %02d:%02d, days 0x%02X\n",
-           seasonName(curSeason), state.runHour, state.runMinute, state.activeDays);
+  webPrint("Season auto-switched to %s run times\n", seasonName(curSeason));
 }
 
 void setUpWebServer() {
   curSeason = preferences.getUChar("curSeason", 0);
   if (curSeason >= NUM_SEASONS) curSeason = 0;
   seedSeasonFromLegacy();
+  migrateSeasonalSchedule();
   loadSeason(curSeason);
+  loadSchedule();
   state.valveEnabled = preferences.getUChar("valveEn", 0xFF);  // global, not per-season; default all enabled
 
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
