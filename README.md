@@ -112,7 +112,9 @@ Once connected, the web dashboard has three tabs:
   watering on/off switch, and a live debug log.
 - **Valves** — a "test" button per valve (runs it for up to a minute,
   useful for checking wiring or manually watering one zone), an editable
-  name and run-time slider per valve, which days of the week the schedule
+  name, run-time slider and an **enabled** checkbox per valve (an
+  unticked valve is skipped by every watering sequence and can't be tested),
+  which days of the week the schedule
   is allowed to run on, and the daily start time (entered in 24-hour time,
   with a live 12-hour readout next to it so an evening schedule can't be
   mistaken for a morning one), plus a "Run Watering Sequence Now" button to
@@ -193,9 +195,12 @@ Several independent safeguards keep a valve from being left running:
 - **Hard limits** in `config.h` that don't depend on the schedule or the
   temperature scaling: no valve stays open longer than
   `MAX_VALVE_SECONDS` (2 hours) in one go, and all valves together are
-  open no longer than `MAX_DAILY_SECONDS` (8 hours) per day. Past the
-  daily limit everything closes and nothing opens again until the next
-  day. (The daily count is kept in memory, so a reboot restarts it.)
+  open no longer than `MAX_DAILY_SECONDS` (8 hours) per day. A watering
+  sequence that wouldn't fit in what's left of the day has every valve's
+  run time cut by the same percentage, so no zone is left out (the Status
+  log says so). Past the daily limit everything closes and nothing opens
+  again until the next day. (The daily count is kept in memory, so a reboot
+  restarts it.)
 - An optional **master valve**, with an optional "dead-man" circuit that
   closes it if the processor stops: see
   [Master valve](#master-valve-optional).
@@ -301,9 +306,10 @@ firmware actually achieved (`Master valve pulse averaged … Hz`).
 ## Seasonal schedule profiles
 
 The Valves tab has a **season profile** selector (Summer / Fall / Winter /
-Spring). Each season stores its own complete schedule — start time, active
-days, and every valve's name and run time — so you can set watering up
-once per season and switch between them instead of re-entering everything.
+Spring). Each season stores its own **run time for every valve**, so you can
+set the amounts once per season and switch between them instead of
+re-entering everything. The start time, the days to water and the valve
+names are the same in every season.
 
 - **Automatic switching:** Sprinky switches to the matching profile on
   Mar 1 (Spring), Jun 1 (Summer), Sep 1 (Fall) and Dec 1 (Winter), once
@@ -311,15 +317,18 @@ once per season and switch between them instead of re-entering everything.
   southern hemisphere (a negative latitude on the Setup tab). It never
   switches in the middle of a watering cycle.
 - **Manual override:** selecting a season in the dropdown immediately
-  loads that profile's saved schedule and makes it the active one. A
+  loads that profile's saved run times and makes it the active one. A
   manual pick holds until the next of those dates, then automatic
   switching takes over again. The active season is kept across reboots.
-- **"Save schedule"** writes the fields currently on screen into the
-  selected season's slot.
+- **"Save schedule"** writes the valve run times currently on screen into the
+  selected season's slot, and the start time, days and valve names into the
+  shared settings.
 - Only one profile is active at a time.
 
 On first boot after updating to this firmware, your existing schedule is
-copied into the **Summer** profile, so nothing is lost.
+kept: the start time, days and names of the season that was active become
+the shared settings, and run times saved before seasons existed are copied
+into the **Summer** profile, so nothing is lost.
 
 The Temperature scaling toggle is a single global setting, not per-season.
 
@@ -375,7 +384,10 @@ run doesn't stop it.
 A scheduled run is also skipped when the outside temperature is below
 37 °F (`FREEZE_SKIP_F` in `config.h`) at start time. It uses the same
 temperature the Status tab shows, so with no sensor and no internet (a
-fixed 70 °F) it never triggers.
+fixed 70 °F) it never triggers. If a run falls due right after a reboot
+before any temperature is known (a board with no sensor is still waiting for
+Open-Meteo), Sprinky holds it for up to 2 minutes (`FREEZE_WAIT_MS`) to get
+one; if none arrives it waters without the freeze check.
 
 ## Temperature-adjusted watering
 
@@ -509,7 +521,7 @@ valves or change the schedule. No MQTT broker, add-on or reflash is needed.
 1. Copy the block below into your `configuration.yaml` (or a
    [package](https://www.home-assistant.io/docs/configuration/packages/)
    file).
-2. Replace `192.168.0.18` with your controller's IP address. Use an IP
+2. Replace `192.168.1.50` with your controller's IP address. Use an IP
    address (give the controller a DHCP reservation in your router) rather
    than `sprinky.local`: Home Assistant OS and Docker installs often can't
    resolve `.local` names.
@@ -517,7 +529,7 @@ valves or change the schedule. No MQTT broker, add-on or reflash is needed.
 
 ```yaml
 rest:
-  - resource: http://192.168.0.18/api/status
+  - resource: http://192.168.1.50/api/status
     scan_interval: 60
     timeout: 10
     sensor:
